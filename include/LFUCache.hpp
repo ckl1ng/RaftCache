@@ -88,6 +88,46 @@ public:
         freq_table_[cnt].erase(it->second);
         key_table_.erase(key);
     }
+
+    std::string SerializeToString() override {
+        std::lock_guard<std::mutex> lock(mtx);
+        std::ostringstream oss;
+        auto now = std::chrono::steady_clock::now();
+        
+        oss << capacity_ << " " << min_freq_ << " " << key_table_.size() << "\n";
+        
+        for (const auto& pair : freq_table_) {
+            for (const auto& node : pair.second) {
+                int ttl = std::chrono::duration_cast<std::chrono::milliseconds>(node.expire_at - now).count();
+                oss << node.key << " " << node.val << " " << node.freq << " " << ttl << "\n";
+            }
+        }
+        return oss.str();
+    }
+
+    void DeserializeFromString(const std::string& snapshot) override {
+        std::lock_guard<std::mutex> lock(mtx);
+        key_table_.clear();
+        freq_table_.clear();
+        
+        std::istringstream iss(snapshot);
+        size_t stored_capacity, size;
+        if (!(iss >> stored_capacity >> min_freq_ >> size)) return;
+        
+        auto now = std::chrono::steady_clock::now();
+        for (size_t i = 0; i < size; ++i) {
+            Key k; 
+            Value v; 
+            int freq, ttl;
+            if (iss >> k >> v >> freq >> ttl) {
+                if (ttl > 0) {
+                    auto expire_at = now + std::chrono::milliseconds(ttl);
+                    freq_table_[freq].push_back({k, v, freq, expire_at});
+                    key_table_[k] = std::prev(freq_table_[freq].end());
+                }
+            }
+        }
+    }
 };
 
 #endif

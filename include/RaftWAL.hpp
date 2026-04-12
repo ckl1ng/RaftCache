@@ -15,6 +15,7 @@ class RaftWAL {
 private:
     int meta_fd_;
     int log_fd_;
+    int node_id_;
     std::vector<off_t> log_offsets_;
 
     struct LogHeader {
@@ -117,6 +118,51 @@ public:
         }
 
         fsync(log_fd_);
+    }
+
+    /**
+     * 4. 运行时阶段：保存快照 (可选功能，后续实现)
+     *    设计思路：快照文件命名为 "raft_snapshot_{node_id}.bin"，内容格式为 [last_included_index (4 bytes)][last_included_term (4 bytes)][snapshot_data (剩余部分)]
+     *    其中 snapshot_data 是状态
+     */
+    bool LoadSnapshot(int& out_last_index, int& out_last_term, std::string& out_data) {
+        std::string snapshot_name = "raft_snapshot_" + std::to_string(node_id_) + ".bin";   
+        int fd = open(snapshot_name.c_str(), O_RDONLY);
+        if (fd < 0) return false; // 没有快照文件
+
+        int meta[2];
+        if (read(fd, meta, sizeof(meta)) != sizeof(meta)) {
+            close(fd);
+            return false;
+        }
+        out_last_index = meta[0];
+        out_last_term = meta[1];
+
+        off_t file_size = lseek(fd, 0, SEEK_END);
+        lseek(fd, sizeof(meta), SEEK_SET);
+        size_t data_size = file_size - sizeof(meta);
+
+        out_data.resize(data_size);
+        read(fd, &out_data[0], data_size);
+        close(fd);
+        return true;
+    }
+
+    void SaveSnapshot(int last_included_index, int last_included_term, const std::string& snapshot_data) {
+        std::string snapshot_name = "raft_snapshot_" + std::to_string(node_id_) + ".bin";   
+        int fd = open(snapshot_name.c_str(), O_RDWR | O_CREAT | O_TRUNC, 0644);
+        if (fd < 0) {
+            std::cerr << "错误，无法打开快照文件" << std::endl;
+            return;
+        }
+
+        int meta[2] = {last_included_index, last_included_term};
+        write(fd, meta, sizeof(meta));
+        write(fd, snapshot_data.data(), snapshot_data.size());
+        fsync(fd);
+        close(fd);
+
+        // 快照保存后，可以安全地截断 WAL 中的旧日志
     }
 };
 

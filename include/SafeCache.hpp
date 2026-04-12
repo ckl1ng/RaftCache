@@ -41,6 +41,26 @@ public:
         }
     }
 
+    std::string SerializeToString() {
+        std::string snapshot;
+        for (size_t i = 0; i < shard_num_; i++) {
+            snapshot += shards_[i]->SerializeToString() + "\n";
+        }
+        return snapshot;
+    }
+
+    void DeserializeFromString(const std::string& snapshot) {
+        size_t pos = 0, idx = 0;
+        while (idx < shard_num_ && pos < snapshot.size()) {
+            size_t next_pos = snapshot.find('\n', pos);
+            if (next_pos == std::string::npos) break;
+            std::string shard_str = snapshot.substr(pos, next_pos - pos);
+            shards_[idx]->DeserializeFromString(shard_str);
+            pos = next_pos + 1;
+            idx++;
+        }
+    }
+
     void addToBloomFilter(Key key) {
         blf.add(key);
     }

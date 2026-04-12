@@ -36,15 +36,32 @@ int main(int argc, char** argv) {
         }
     });
 
+    raft_node->SetSaveSnapshotCallback([&]() -> std::string {
+        return safe_cache->SerializeToString(); // 需在 SafeCache 实现
+    });
+
+    raft_node->SetLoadSnapshotCallback([&](std::string snapshot_str) {
+        safe_cache->DeserializeFromString(snapshot_str); // 需在 SafeCache 实现
+    });
+
+    raft_node->SetReadCallback([&](std::string key) -> std::pair<bool, std::string>{
+        auto val_opt = safe_cache->get(key);
+        if (val_opt.has_value()) {
+            return {true, val_opt.value()};
+        }
+        return {false, ""};
+    });
+
     std::cout << ">>> 启动分布式内存数据库节点 [" << my_id << "] <<<" << std::endl;
     grpc_provider->StartServer(); 
-    raft_node->Start();          
+    raft_node->ReplayLogs();
+    raft_node->Start();  
     
     std::thread apply_thread(&RaftNode::ApplyTicker, raft_node.get());
-    apply_thread.detach();
+    apply_thread.detach(); 
 
-    std::this_thread::sleep_for(std::chrono::seconds(2)); 
-    
+    std::this_thread::sleep_for(std::chrono::seconds(2));
+  
     // ========================================================
     // 客户端交互逻辑
     // ========================================================
@@ -53,17 +70,25 @@ int main(int argc, char** argv) {
         int opt;
         if (!(std::cin >> opt)) break;
 
-        if (opt == 1) { // 读操作 (本地直接读，注意当前版本可能读到旧数据)
+        if (opt == 1) { // GET 读操作
             std::string key;
             std::cout << "输入 Key: "; std::cin >> key;
             
-            auto val_opt = safe_cache->get(key); // 直接调用原生 get
-            if (val_opt.has_value()) {
-                std::cout << "[Hit] 查询结果: " << val_opt.value() << std::endl;
+            std::string val;
+            bool exists = false;
+            
+            // 无论是 Leader 还是 Follower，都统一调用 FollowerRead 接口
+            // 该接口内部会自动判断：如果是 Leader 走心跳确认，如果是 Follower 走询问+等待
+            if (raft_node->FollowerRead(key, val, exists)) {
+                if (exists) {
+                    std::cout << "[Hit] 线性一致性读取结果: " << val << std::endl;
+                } else {
+                    std::cout << "[Miss] 键不存在。" << std::endl;
+                }
             } else {
-                std::cout << "[Miss] 缓存中不存在此 Key。" << std::endl;
+                std::cout << "[失败] 读取失败，可能是由于网络分区或节点进度过慢。" << std::endl;
             }
-        } 
+        }
         else if (opt == 2) { // 写操作 (必须走 Raft)
             std::string key, val;
             std::cout << "输入 Key: "; std::cin >> key;

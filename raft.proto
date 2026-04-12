@@ -34,12 +34,6 @@ message AppendEntriesReplyMsg {
     bool success = 2;
 }
 
-service RaftService {
-    rpc RequestVote(RequestVoteArgsMsg) returns (RequestVoteReplyMsg);
-    rpc AppendEntries(AppendEntriesArgsMsg) returns (AppendEntriesReplyMsg);
-    rpc ForwardClientCmd(ClientCmdArgsMsg) returns (ClientCmdReplyMsg);
-}
-
 message ClientCmdArgsMsg {
     string command = 1;
 }
@@ -47,4 +41,48 @@ message ClientCmdArgsMsg {
 message ClientCmdReplyMsg {
     bool success = 1;
     int32 leader_id = 2; // 如果转发失败，告诉发起者最新的 Leader 是谁
+}
+
+message ClientReadArgsMsg {
+    string key = 1;
+}
+
+message ClientReadReplyMsg {
+    bool success = 1;
+    int32 leader_id = 2;
+    string value = 3;     // 读取到的值
+    bool exists = 4;      // 键是否存在
+}
+
+message InstallSnapshotArgs {
+    int32 term = 1;              
+    int32 leaderId = 2;           
+    int32 lastIncludedIndex = 3;   
+    int32 lastIncludedTerm = 4;    
+    bytes data = 5;                
+}
+
+message InstallSnapshotReply {
+    int32 term = 1;
+}
+
+message ReadIndexArgs {
+    int32 cluster_id = 1;
+}
+
+message ReadIndexReply {
+    int32 term = 1;
+    int32 read_index = 2;
+    bool success = 3;
+}
+
+service RaftService {
+    rpc RequestVote(RequestVoteArgsMsg) returns (RequestVoteReplyMsg);
+    rpc AppendEntries(AppendEntriesArgsMsg) returns (AppendEntriesReplyMsg);
+    rpc ForwardClientCmd(ClientCmdArgsMsg) returns (ClientCmdReplyMsg);
+
+    rpc InstallSnapshot(InstallSnapshotArgs) returns (InstallSnapshotReply);
+    rpc ForwardClientRead(ClientReadArgsMsg) returns (ClientReadReplyMsg);
+
+    rpc GetReadIndex(ReadIndexArgs) returns (ReadIndexReply);
 }

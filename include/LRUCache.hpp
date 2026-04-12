@@ -6,6 +6,7 @@
 #include <mutex>
 #include <chrono>
 #include <optional>
+#include <sstream>
 #include "ICachePolicy.h"
 #include "ExpirationGenerator.hpp"
 
@@ -75,6 +76,46 @@ public:
         if (it != fd_.end()) {
             lst_.erase(it->second);
             fd_.erase(it);
+        }
+    }
+
+    std::string SerializeToString() override {
+        std::lock_guard<std::mutex> lock(mtx);
+        std::ostringstream oss;
+        auto now = std::chrono::steady_clock::now();
+
+        oss << capacity_ << " " << lst_.size() << "\n";
+
+        for (const auto& node : lst_) {
+            int ttl = std::chrono::duration_cast<std::chrono::milliseconds>(node.expire_at - now).count();
+            oss << node.key << " " << node.val << " " << ttl << "\n";
+        }
+        return oss.str();
+    }
+
+    void DeserializeFromString(const std::string& snapshot) override {
+        std::lock_guard<std::mutex> lock(mtx);
+        lst_.clear();
+        fd_.clear();
+        
+        std::istringstream iss(snapshot);
+        size_t stored_capacity, size;
+        if (!(iss >> stored_capacity >> size)) return;
+        
+        // capacity_ = stored_capacity; // 可选：是否用快照中的容量覆盖当前容量
+        
+        auto now = std::chrono::steady_clock::now();
+        for (size_t i = 0; i < size; ++i) {
+            Key k; 
+            Value v; 
+            int ttl;
+            if (iss >> k >> v >> ttl) {
+                if (ttl > 0) { // 只恢复未过期的数据
+                    auto expire_at = now + std::chrono::milliseconds(ttl);
+                    lst_.push_back({k, v, expire_at});
+                    fd_[k] = std::prev(lst_.end());
+                }
+            }
         }
     }
 };

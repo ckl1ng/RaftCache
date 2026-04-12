@@ -22,7 +22,7 @@ private:
     std::mutex mtx_;
     NodeState state_;
     int me_;                        // 我的节点 ID
-
+    
     // === 持久化状态 ===
     int current_term_;
     int current_leader_id_ = -1;
@@ -42,12 +42,30 @@ private:
     RaftWAL wal_;
 
     std::condition_variable apply_cond_;
+    std::condition_variable read_cond_;
 
     ExpirationGenerator jitter_generator_; // 过期时间(随机数生成器)
     std::chrono::system_clock::time_point last_heartbeat_time_; // 上次收到心跳的时间
     
+    int last_included_index_ = 0; // 已经包含在快照中的最后一个日志索引
+    int last_included_term_ = 0;  // 已经包含在快照中的最后一个日志的任期
+
     // 缓存失效的回调函数
     std::function<void(std::string, std::string, std::string)> apply_callback_;
+
+    std::function<std::string()>save_snapshot_callback_;
+
+    std::function<void(std::string)> load_snapshot_callback_;
+
+    std::function<std::pair<bool, std::string>(std::string)> read_callback_;
+
+    int GetArrayIndex(int log_index) {
+        return log_index - last_included_index_;
+    }
+
+    LogEntry GetLogEntry(int log_index) {
+        return logs_[GetArrayIndex(log_index)];
+    }
 
     // 获取 150~300ms 的随机超时时间
     int GetRandomTimeout() {
@@ -99,9 +117,44 @@ public:
         match_index_.resize(peers_size_, 0);
     }
 
+    void ReplayLogs() {
+        int saved_log_size = logs_.size();
+
+        std::cout << "Node[" << me_ << "]开始重放WAL日志" << std::endl;
+
+        for (int i = 1; i < saved_log_size; i++) {
+            const auto& entry = logs_[i];
+            std::string type, key, val;
+            ParseCommand(entry.command, type, key, val);
+
+            if (apply_callback_) {
+                apply_callback_(type, key, val);
+            }
+
+            last_applied_ = i;
+            commit_index_ = i;
+        }
+        std::cout << "Node[" << me_ << "] WAL 重放完成，当前 last_applied: " << last_applied_ << std::endl;
+    }
+
     void SetApplyCallback(std::function<void(std::string, std::string, std::string)> cb) {
         std::lock_guard<std::mutex> lock(mtx_);
         apply_callback_ = cb;
+    }
+
+    void SetSaveSnapshotCallback(std::function<std::string()> cb) {
+        std::lock_guard<std::mutex> lock(mtx_);
+        save_snapshot_callback_ = cb;
+    }
+
+    void SetLoadSnapshotCallback(std::function<void(std::string)> cb) {
+        std::lock_guard<std::mutex> lock(mtx_);
+        load_snapshot_callback_ = cb;
+    }
+
+    void SetReadCallback(std::function<std::pair<bool, std::string>(std::string)> cb) {
+        std::lock_guard<std::mutex> lock(mtx_);
+        read_callback_ = cb;
     }
 
     void PrintState() {
@@ -267,6 +320,11 @@ public:
         for (int i = 0; i < peers_size_; i++) {
             if (i == me_) continue;
 
+            if (next_index_[i] <= last_included_index_) {
+                SendInstallSnapshot(i);
+                continue;
+            }
+
             AppendEntriesArgs args;
             args.term = current_term_;
             args.leaderId = me_;
@@ -402,16 +460,17 @@ public:
     void ApplyTicker() {
         while (true) {
             std::vector<LogEntry> logs_to_apply;
+            int target_commit = 0;
             {
                 std::unique_lock<std::mutex> lock(mtx_);
                 apply_cond_.wait(lock, [this]() {
                     return this->commit_index_ > this->last_applied_;
                 });
 
+                target_commit = commit_index_;
                 for (int i = last_applied_ + 1; i <= commit_index_; i++) {
-                    logs_to_apply.push_back(logs_[i]);
+                    logs_to_apply.push_back(GetLogEntry(i));
                 }
-                last_applied_ = commit_index_;
             }
 
             for (const auto& entry : logs_to_apply) {
@@ -419,13 +478,22 @@ public:
                 std::string type, key, val;
                 ParseCommand(cmd, type, key, val);
 
-                // 通知 SafeCache 真正去执行操作！
+                // 通知 SafeCache
                 if (apply_callback_) {
                     apply_callback_(type, key, val);
                 }
+            }
 
-                std::cout << "Node[" << me_ << "] 应用日志(Index:" << entry.index 
-                          << ") | 命令: " << cmd << " -> 已同步至本地缓存!" << std::endl;
+            {
+                std::unique_lock<std::mutex> lock(mtx_);
+                last_applied_ = target_commit;
+                read_cond_.notify_all();
+
+                if (logs_.size() > 500) {
+                    std::cout << "Node[" << me_ << "] 日志数量超过阈值，开始生成 Snapshot 并截断日志..." << std::endl;
+                    lock.unlock();
+                    TakeSnapshot(last_applied_);
+                }
             }
         }
     }
@@ -472,6 +540,260 @@ public:
     int GetLeaderId() {
         std::lock_guard<std::mutex> lock(mtx_);
         return current_leader_id_;
+    }
+
+    void TakeSnapshot(int index_to_snapshot) {
+        std::lock_guard<std::mutex> lock(mtx_);
+        if (index_to_snapshot <= last_included_index_) return;
+
+        // 1. 调用回调，获取状态机完整快照
+        std::string snapshot_data = save_snapshot_callback_();
+
+        // 2. 截断内存日志：丢弃 index_to_snapshot 及之前的日志
+        int array_idx = GetArrayIndex(index_to_snapshot);
+        last_included_term_ = logs_[array_idx].term;
+        
+        std::vector<LogEntry> new_logs;
+        // 保留一条 dummy log 作为占位符，其 term 和 index 为 last_included 
+        new_logs.push_back({last_included_term_, index_to_snapshot, "DUMMY"});
+        for (int i = array_idx + 1; i < logs_.size(); i++) {
+            new_logs.push_back(logs_[i]);
+        }
+        logs_ = std::move(new_logs);
+        last_included_index_ = index_to_snapshot;
+
+        // 3. 将 snapshot_data 和 last_included 写入磁盘文件 (RaftWAL 需要支持 SaveSnapshot)
+        wal_.SaveSnapshot(last_included_index_, last_included_term_, snapshot_data);
+    }
+
+    void SendInstallSnapshot(int server_id) {
+        std::string snapshot_data;
+        if (save_snapshot_callback_) {
+            snapshot_data = save_snapshot_callback_();
+        }
+
+        // 这里我们直接把快照数据放在 AppendEntriesArgs 的 entries 字段里，实际生产环境会单独设计 InstallSnapshot RPC
+        AppendEntriesArgs args;
+        args.term = current_term_;
+        args.leaderId = me_;
+        args.leaderCommit = commit_index_;
+        args.prevLogIndex = last_included_index_;
+        args.prevLogTerm = last_included_term_;
+        args.entries.push_back({last_included_term_, last_included_index_, snapshot_data});
+
+        std::thread([this, server_id, args]() {
+            AppendEntriesReply reply;
+            bool rpc_success = this->rpc_->SendAppendEntries(server_id, args, reply);
+            if (!rpc_success) return;
+
+            std::unique_lock<std::mutex> lock(this->mtx_);
+            if (reply.term > this->current_term_) {
+                this->current_term_ = reply.term;
+                this->state_ = NodeState::FOLLOWER;
+                this->voted_for_ = -1;
+                return;
+            }
+
+            if (this->state_ != NodeState::LEADER) return;
+
+            if (reply.success) {
+                this->match_index_[server_id] = last_included_index_;
+                this->next_index_[server_id] = last_included_index_ + 1;
+            }
+        }).detach();
+    }
+
+    void SendInstallSnapshot(int server_id, const InstallSnapshotArgs& args, InstallSnapshotReply& reply) {
+        std::thread([this, server_id, args]() {
+            InstallSnapshotReply reply;
+            bool rpc_success = this->rpc_->SendInstallSnapshot(server_id, args, reply);
+            if (!rpc_success) return;
+
+            std::unique_lock<std::mutex> lock(this->mtx_);
+            if (reply.term > this->current_term_) {
+                this->current_term_ = reply.term;
+                this->state_ = NodeState::FOLLOWER;
+                this->voted_for_ = -1;
+                return;
+            }
+
+            if (this->state_ != NodeState::LEADER) return;
+
+            this->match_index_[server_id] = args.lastIncludedIndex;
+            this->next_index_[server_id] = args.lastIncludedIndex + 1;
+        }).detach();
+    }
+
+    void HandleInstallSnapshot(const InstallSnapshotArgs& args, InstallSnapshotReply& reply) {
+        std::lock_guard<std::mutex> lock(mtx_);
+        reply.term = current_term_;
+        
+        // 规则 1：旧大哥的快照我不听
+        if (args.term < current_term_) {
+            return;
+        }
+        
+        // 承认新大哥
+        current_term_ = args.term;
+        state_ = NodeState::FOLLOWER;
+        last_heartbeat_time_ = std::chrono::system_clock::now(); // 重置耐心
+        current_leader_id_ = args.leaderId;
+
+        // 规则 2：如果你发给我的快照还不如我自己新，丢弃
+        if (args.lastIncludedIndex <= last_included_index_) {
+            return;
+        }
+
+        // 更新内存指针
+        last_included_index_ = args.lastIncludedIndex;
+        last_included_term_ = args.lastIncludedTerm;
+        
+        // 清空现有的所有冲突日志，装入 dummy 日志
+        logs_.clear();
+        logs_.push_back({last_included_term_, last_included_index_, "DUMMY"});
+        
+        commit_index_ = std::max(commit_index_, last_included_index_);
+        last_applied_ = std::max(last_applied_, last_included_index_);
+
+        // 核心步骤：将收到的快照直接盖在状态机上
+        if (load_snapshot_callback_) {
+            load_snapshot_callback_(args.data);
+        }
+
+        // 核心步骤：持久化快照到磁盘
+        wal_.SaveSnapshot(last_included_index_, last_included_term_, args.data);
+    }
+
+    bool LinearizableRead(const std::string& key, std::string& out_val, bool& out_exists) {
+        int read_index = 0;
+        {
+            std::unique_lock<std::mutex> lock(mtx_);
+            if (state_ != NodeState::LEADER) return false; 
+            
+            // 规则1: Leader 必须在当前任期提交至少一条日志才能提供安全读
+            if (logs_[commit_index_].term != current_term_) {
+                return false;
+            }
+
+            // 规则2: 记录当前的 commit_index 为 read_index
+            read_index = commit_index_;
+
+            // 规则3: 广播一轮心跳，确认自己还是多数派认可的 Leader
+            if (!ConfirmLeadershipSync(lock)) {
+                return false; // 失去 Leader 身份、脑裂或心跳超时
+            }
+        } // 解锁
+
+        // 规则4: 等待状态机的 last_applied 推进到 read_index
+        {
+            std::unique_lock<std::mutex> lock(mtx_);
+            read_cond_.wait(lock, [this, read_index]() {
+                return last_applied_ >= read_index;
+            });
+        }
+
+        // 规则5: 安全地从状态机（缓存）中读取数据
+        if (read_callback_) {
+            auto res = read_callback_(key);
+            out_exists = res.first;
+            out_val = res.second;
+        }
+        return true;
+    }
+
+    // 同步确认自己是否依然是多数派认可的合法 Leader
+    bool ConfirmLeadershipSync(std::unique_lock<std::mutex>& lock) {
+        auto ack_count = std::make_shared<int>(1);
+        auto cond = std::make_shared<std::condition_variable>();
+        auto is_done = std::make_shared<bool>(false);
+
+        for (int i = 0; i < peers_size_; i++) {
+            if (i == me_) continue;
+
+            AppendEntriesArgs args;
+            args.term = current_term_;
+            args.term = current_term_;
+            args.leaderId = me_;
+            args.leaderCommit = commit_index_;
+            args.prevLogIndex = next_index_[i] - 1;
+            args.prevLogTerm = logs_[args.prevLogIndex].term;
+
+            std::thread([this, i, args, ack_count, cond, is_done, term = current_term_]() {
+                AppendEntriesReply reply;
+                bool rpc_success = this->rpc_->SendAppendEntries(i, args, reply);
+                
+                std::unique_lock<std::mutex> thread_lock(this->mtx_);
+                if (this->current_term_ != term || this->state_ != NodeState::LEADER) return;
+                
+                // 如果对方回应且任期正确，说明承认我是 Leader
+                if (rpc_success && reply.term == term) {
+                    (*ack_count)++;
+                    if (*ack_count > peers_size_ / 2) {
+                        *is_done = true;
+                        cond->notify_one();
+                    }
+                }
+            }).detach();
+        }
+
+        cond->wait_for(lock, std::chrono::milliseconds(200), [&]() {
+            return *is_done || state_ != NodeState::LEADER;
+        });
+
+        // 验证唤醒原因：是被多数派确认了，还是因为超时/状态变更
+        return *is_done && state_ == NodeState::LEADER;
+    }
+
+    bool HandleGetReadIndex(int& out_index) {
+        std::unique_lock<std::mutex> lock(mtx_);
+        if (state_ != NodeState::LEADER) return false;
+
+        if (logs_[commit_index_].term != current_term_) return false;
+
+        if (ConfirmLeadershipSync(lock)) {
+            out_index = commit_index_;
+            return true;
+        }
+        return false;
+    }
+
+    bool FollowerRead(const std::string& key, std::string& out_val, bool& out_exists) {
+        int read_index = 0;
+        int leader_id = -1;
+
+        {
+            std::lock_guard<std::mutex> lock(mtx_);
+            if (state_ == NodeState::LEADER) {
+                return LinearizableRead(key, out_val, out_exists);
+            }
+            leader_id = current_leader_id_;
+        }
+
+        if (leader_id == -1) return false;
+
+        if (!rpc_->GetReadIndex(leader_id, read_index)) {
+            return false;
+        }
+
+        {
+            std::unique_lock<std::mutex> lock(mtx_);
+            bool reached = read_cond_.wait_for(lock, std::chrono::milliseconds(500), [this, read_index]() {
+                return this->last_applied_ >= read_index;
+            });
+
+            if (!reached) return false;
+        }
+
+        if (read_callback_) {
+            auto res = read_callback_(key);
+            out_exists = res.first;
+            out_val = res.second;
+        }
+        return true;
+    }
+
+    int GetCurrentTerm() {
+        return current_term_;
     }
 };
 

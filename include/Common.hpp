@@ -46,4 +46,16 @@ struct AppendEntriesReply {
     bool success;         
 };
 
+struct InstallSnapshotArgs {
+    int term;
+    int leaderId;
+    int lastIncludedIndex;
+    int lastIncludedTerm;
+    std::string data;
+};
+
+struct InstallSnapshotReply {
+    int term;
+};
+
 #endif
