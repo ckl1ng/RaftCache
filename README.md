@@ -1,7 +1,7 @@
 markdown
 # RaftCache
 
-RaftCache 是一个基于 Raft 共识算法的强一致性分布式内存缓存系统。它结合了多策略本地缓存（LRU / LFU / ARC）与 Raft 协议，提供高可用、线性一致性的键值存储服务。
+RaftCache 是一个基于 Raft 共识算法的强一致性分布式内存缓存系统。它结合了多策略本地缓存（LRU / LFU / ARC）与 Raft 协议，提供线性一致性的键值存储服务。
 
 ## 特性
 

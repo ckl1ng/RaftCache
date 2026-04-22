@@ -14,9 +14,7 @@
 #include <condition_variable>
 #include <memory>
 
-// ==========================================
-// 3. Raft 节点核心实现
-// ==========================================
+// Raft 节点核心实现
 class RaftNode {
 private:
     std::mutex mtx_;

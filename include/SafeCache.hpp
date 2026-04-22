@@ -90,7 +90,7 @@ public:
         }
 
         addToBloomFilter(key);
-        Value db_val = db_loader(key);
+        Value db_val = db_loader(key);// 从数据库加载数据
 
         put(key, db_val, ttl_ms);
         return db_val;

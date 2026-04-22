@@ -92,7 +92,7 @@ public:
         write(meta_fd_, meta_data, sizeof(meta_data));
     }
 
-    // 3. 运行时阶段：截断冲突日志 (非常关键！)
+    // 3. 运行时阶段：截断冲突日志
     void TruncateLog(int index) {
         if (index < log_offsets_.size()) {
             off_t truncate_point = log_offsets_[index];
@@ -120,11 +120,6 @@ public:
         fsync(log_fd_);
     }
 
-    /**
-     * 4. 运行时阶段：保存快照 (可选功能，后续实现)
-     *    设计思路：快照文件命名为 "raft_snapshot_{node_id}.bin"，内容格式为 [last_included_index (4 bytes)][last_included_term (4 bytes)][snapshot_data (剩余部分)]
-     *    其中 snapshot_data 是状态
-     */
     bool LoadSnapshot(int& out_last_index, int& out_last_term, std::string& out_data) {
         std::string snapshot_name = "raft_snapshot_" + std::to_string(node_id_) + ".bin";   
         int fd = open(snapshot_name.c_str(), O_RDONLY);

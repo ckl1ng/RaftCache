@@ -105,6 +105,7 @@ public:
         return oss.str();
     }
 
+
     void DeserializeFromString(const std::string& snapshot) override {
         std::lock_guard<std::mutex> lock(mtx);
         key_table_.clear();

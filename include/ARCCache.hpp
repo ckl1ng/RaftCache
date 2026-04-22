@@ -146,7 +146,7 @@ public:
         std::lock_guard<std::mutex> lock(mtx);
         auto it = cache.find(key);
         if (it != cache.end()) {
-            remove_from_list(it->second); // 调用你现有的私有辅助函数
+            remove_from_list(it->second);
             cache.erase(it);
         }
     }

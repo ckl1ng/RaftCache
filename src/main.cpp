@@ -11,7 +11,7 @@ int main(int argc, char** argv) {
     int my_id = 0;
     if (argc > 1) my_id = std::stoi(argv[1]);
 
-    auto safe_cache = std::make_shared<SafeCache<std::string, std::string>>(32, 100, CacheAlgo::LRU);
+    auto safe_cache = std::make_shared<SafeCache<std::string, std::string>>(32, 1000, CacheAlgo::LRU);
 
     std::unordered_map<int, std::string> peer_addresses = {
         {0, "127.0.0.1:50000"}, {1, "127.0.0.1:50001"}, {2, "127.0.0.1:50002"}
@@ -24,9 +24,6 @@ int main(int argc, char** argv) {
     auto raft_node = std::make_shared<RaftNode>(my_id, 3, grpc_provider.get());
     grpc_provider->SetRaftNode(raft_node.get());
 
-    // ========================================================
-    // 【核心改造】：Raft 状态机的回调，这里是唯一能修改缓存的地方
-    // ========================================================
     raft_node->SetApplyCallback([&](std::string type, std::string key, std::string val) {
         if (type == "PUT") {
             // 所有节点走到这里，说明集群已经达成了共识，放心写入缓存
@@ -55,16 +52,14 @@ int main(int argc, char** argv) {
     std::cout << ">>> 启动分布式内存数据库节点 [" << my_id << "] <<<" << std::endl;
     grpc_provider->StartServer(); 
     raft_node->ReplayLogs();
-    raft_node->Start();  
+    raft_node->Start();
     
     std::thread apply_thread(&RaftNode::ApplyTicker, raft_node.get());
     apply_thread.detach(); 
 
     std::this_thread::sleep_for(std::chrono::seconds(2));
   
-    // ========================================================
     // 客户端交互逻辑
-    // ========================================================
     while (true) {
         std::cout << "\n[输入命令] 1:GET, 2:PUT, 3:DEL, 4:Status" << std::endl;
         int opt;
@@ -77,8 +72,6 @@ int main(int argc, char** argv) {
             std::string val;
             bool exists = false;
             
-            // 无论是 Leader 还是 Follower，都统一调用 FollowerRead 接口
-            // 该接口内部会自动判断：如果是 Leader 走心跳确认，如果是 Follower 走询问+等待
             if (raft_node->FollowerRead(key, val, exists)) {
                 if (exists) {
                     std::cout << "[Hit] 线性一致性读取结果: " << val << std::endl;
@@ -89,7 +82,7 @@ int main(int argc, char** argv) {
                 std::cout << "[失败] 读取失败，可能是由于网络分区或节点进度过慢。" << std::endl;
             }
         }
-        else if (opt == 2) { // 写操作 (必须走 Raft)
+        else if (opt == 2) { // 写操作
             std::string key, val;
             std::cout << "输入 Key: "; std::cin >> key;
             std::cout << "输入 Value: "; std::cin >> val;
@@ -117,7 +110,7 @@ int main(int argc, char** argv) {
                 }
             }
         }
-        else if (opt == 3) { // 删操作 (必须走 Raft)
+        else if (opt == 3) { // 删操作
             std::string key;
             std::cout << "输入 Key: "; std::cin >> key;
             
